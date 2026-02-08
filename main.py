@@ -469,6 +469,36 @@ async def ina_task():
                     ring_add("[%s] >>> EVENT: MAINS POWER LOST <<<" % (ts_hms(),))
 
             STATE["last_state"] = st
+            
+            # Load detection when mains is ON (CHARGING or IDLE state)
+            if st in ["MAINS_OK_CHARGING", "IDLE"] and STATE["mains_connected"]:
+                load_detection_samples += 1
+                
+                # After collecting enough samples, check for load changes
+                if load_detection_samples > WIN_SIZE * 2:
+                    current_avg = abs(avg)
+                    
+                    # Detect significant change in current
+                    if abs(current_avg - prev_avg_when_mains_on) > THRESH_LOAD_CHANGE_mA:
+                        # Load connected (current increased)
+                        if current_avg > prev_avg_when_mains_on + THRESH_LOAD_CHANGE_mA:
+                            if not STATE["load_connected"]:
+                                STATE["load_connected"] = True
+                                STATE["last_load_on"] = ts_hms()
+                                add_event("🔌 Навантаження підключено (%.1f mA)" % current_avg)
+                                ring_add("[%s] >>> EVENT: LOAD CONNECTED (%.1f mA) <<<" % (ts_hms(), current_avg))
+                        
+                        # Load disconnected (current decreased)
+                        elif current_avg < prev_avg_when_mains_on - THRESH_LOAD_CHANGE_mA:
+                            if STATE["load_connected"]:
+                                STATE["load_connected"] = False
+                                STATE["last_load_off"] = ts_hms()
+                                add_event("⚠️ Навантаження відключено")
+                                ring_add("[%s] >>> EVENT: LOAD DISCONNECTED <<<" % (ts_hms(),))
+                    
+                    # Update baseline for next comparison
+                    prev_avg_when_mains_on = current_avg
+                    load_detection_samples = 0
 
             # mAh only when discharge
             if st == "MAINS_LOST_DISCHARGE":
@@ -842,8 +872,11 @@ async def handle_client(cl):
                 "baseline_mA": round(STATE["baseline_mA"], 2),
                 "invert": STATE["invert"],
                 "mains_connected": STATE["mains_connected"],
+                "load_connected": STATE["load_connected"],
                 "last_mains_on": STATE["last_mains_on"],
                 "last_mains_off": STATE["last_mains_off"],
+                "last_load_on": STATE["last_load_on"],
+                "last_load_off": STATE["last_load_off"],
             })
 
         elif path == "/api/events" and method == "GET":
