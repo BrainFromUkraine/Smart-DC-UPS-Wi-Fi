@@ -37,6 +37,8 @@ LOAD_ON_mA = 60      # Extra discharge to detect load connected
 LOAD_OFF_mA = 20     # Extra discharge to detect load disconnected
 LOAD_DEBOUNCE_SEC = 4  # Debounce time for load state changes
 BASE_DISCHARGE_MEASURE_SEC = 4  # Time to measure base discharge after mains lost
+BASE_INVALID_MARGIN_mA = 25  # Margin for detecting invalid base (discharge < base - margin)
+BASE_INVALID_STABLE_SEC = 3  # Seconds to confirm base is invalid
 
 # AP provisioning
 AP_SSID = "INA-SETUP"
@@ -341,51 +343,80 @@ async def ina_task():
     except:
         pass
 
-    # Baseline: 240V ON, no load changes
-    ring_add("[%s] Up: %.1fs Do NOT touch wiring. Measuring baseline (240V ON, NO load changes)..." % (ts_hms(), uptime_s()))
-    samples = []
-    for _ in range(30):
+    # BUG A FIX: Check if starting on battery
+    # Quick check for mains presence before baseline/polarity
+    battery_startup = False
+    quick_samples = []
+    for _ in range(5):
         try:
             raw = mA_from_mV(shunt_mV(i2c))
-            samples.append(raw)
+            quick_samples.append(raw)
         except:
             pass
         await asyncio.sleep(0.1)
+    
+    if quick_samples:
+        quick_avg = sum(quick_samples) / len(quick_samples)
+        # If discharge is high (>60mA absolute), likely on battery
+        if abs(quick_avg) > 60:
+            battery_startup = True
+            ring_add("[%s] BOOT_MODE: MAINS_PRESENT=0 battery_startup=1" % (ts_hms(),))
+            ring_add("[%s] Starting on BATTERY - skipping baseline/polarity test" % (ts_hms(),))
+            # Use minimal baseline for battery mode
+            STATE["baseline_mA"] = 0.0
+            STATE["baseline_noise_mA"] = 0.0
+            STATE["invert"] = False  # Will be determined later if mains returns
+        else:
+            ring_add("[%s] BOOT_MODE: MAINS_PRESENT=1 battery_startup=0" % (ts_hms(),))
 
-    baseline = sum(samples) / len(samples) if samples else 0.0
-    noise = (max(samples) - min(samples)) if samples else 0.0
-    STATE["baseline_mA"] = baseline
-    STATE["baseline_noise_mA"] = noise
+    # Only do baseline and polarity test if NOT on battery startup
+    if not battery_startup:
+        # Baseline: 240V ON, no load changes
+        ring_add("[%s] Up: %.1fs Do NOT touch wiring. Measuring baseline (240V ON, NO load changes)..." % (ts_hms(), uptime_s()))
+        samples = []
+        for _ in range(30):
+            try:
+                raw = mA_from_mV(shunt_mV(i2c))
+                samples.append(raw)
+            except:
+                pass
+            await asyncio.sleep(0.1)
 
-    ring_add("[%s] Up: %.1fs BASELINE %.1fmA  noise %.2fmA" % (ts_hms(), uptime_s(), baseline, noise))
+        baseline = sum(samples) / len(samples) if samples else 0.0
+        noise = (max(samples) - min(samples)) if samples else 0.0
+        STATE["baseline_mA"] = baseline
+        STATE["baseline_noise_mA"] = noise
 
-    # Polarity test
-    ring_add("[%s] POLARITY TEST: turn OFF 240V for ~3s, then ON" % (ts_hms(),))
+        ring_add("[%s] Up: %.1fs BASELINE %.1fmA  noise %.2fmA" % (ts_hms(), uptime_s(), baseline, noise))
 
-    b = []
-    for _ in range(10):
-        try:
-            b.append(mA_from_mV(shunt_mV(i2c)))
-        except:
-            pass
-        await asyncio.sleep(0.2)
-    before = sum(b)/len(b) if b else baseline
+        # Polarity test
+        ring_add("[%s] POLARITY TEST: turn OFF 240V for ~3s, then ON" % (ts_hms(),))
 
-    await asyncio.sleep(8)
+        b = []
+        for _ in range(10):
+            try:
+                b.append(mA_from_mV(shunt_mV(i2c)))
+            except:
+                pass
+            await asyncio.sleep(0.2)
+        before = sum(b)/len(b) if b else baseline
 
-    a = []
-    for _ in range(10):
-        try:
-            a.append(mA_from_mV(shunt_mV(i2c)))
-        except:
-            pass
-        await asyncio.sleep(0.2)
-    after = sum(a)/len(a) if a else before
+        await asyncio.sleep(8)
 
-    event_delta = after - before
-    invert = (event_delta < 0)
-    STATE["invert"] = invert
-    ring_add("[%s] POLARITY RESULT invert=%s (event_delta=%.1fmA)" % (ts_hms(), invert, event_delta))
+        a = []
+        for _ in range(10):
+            try:
+                a.append(mA_from_mV(shunt_mV(i2c)))
+            except:
+                pass
+            await asyncio.sleep(0.2)
+        after = sum(a)/len(a) if a else before
+
+        event_delta = after - before
+        invert = (event_delta < 0)
+        STATE["invert"] = invert
+        ring_add("[%s] POLARITY RESULT invert=%s (event_delta=%.1fmA)" % (ts_hms(), invert, event_delta))
+    
     ring_add("[%s] Logging started -> %s" % (ts_hms(), LOG_FILE))
 
     win = []
@@ -401,6 +432,7 @@ async def ina_task():
     base_discharge_mA = 0.0  # Base UPS consumption when mains OFF
     base_discharge_samples = []  # Samples for measuring base discharge
     base_discharge_ready = False  # Flag indicating base discharge is measured
+    base_invalid_counter = 0  # Counter for detecting invalid base
 
     while True:
         try:
@@ -475,10 +507,18 @@ async def ina_task():
                     add_event("⚠️ СВІТЛО ВІДКЛЮЧЕНО! Роутер працює від батареї")
                     ring_add("[%s] >>> EVENT: MAINS POWER LOST <<<" % (ts_hms(),))
                     
+                    # FORCE RESET load_connected on MAINS_LOST
+                    STATE["load_connected"] = False
+                    STATE["load_state"] = "LOAD_OFF"
+                    
+                    # Reset load detection timers
+                    load_debounce_counter = 0
+                    load_pending_state = None
+                    
                     # Start measuring base discharge
                     base_discharge_samples = []
                     base_discharge_ready = False
-                    ring_add("[%s] Measuring base UPS discharge..." % (ts_hms(),))
+                    ring_add("[%s] Measuring base UPS discharge... (load_connected RESET)" % (ts_hms(),))
                     
                 elif STATE["mains_state"] == "MAINS_ON" and prev_mains_state == "MAINS_OFF":
                     # Mains power restored
@@ -507,24 +547,56 @@ async def ina_task():
 
             # === LOAD STATE MACHINE (only active during MAINS_OFF) ===
             if STATE["mains_state"] == "MAINS_OFF":
+                # BUG C FIX: Check if base is invalid (discharge significantly below base)
+                if base_discharge_ready and DISCHARGE_LEVEL_mA < (base_discharge_mA - BASE_INVALID_MARGIN_mA):
+                    base_invalid_counter += SAMPLE_SEC
+                    if base_invalid_counter >= BASE_INVALID_STABLE_SEC:
+                        # Base is invalid - reset and remeasure
+                        ring_add("[%s] BASE_RESET: reason=discharge_below_base discharge=%.1fmA base=%.1fmA" % (ts_hms(), DISCHARGE_LEVEL_mA, base_discharge_mA))
+                        base_discharge_ready = False
+                        base_discharge_samples = []
+                        STATE["load_connected"] = False
+                        STATE["load_state"] = "LOAD_OFF"
+                        load_debounce_counter = 0
+                        load_pending_state = None
+                        base_invalid_counter = 0
+                else:
+                    base_invalid_counter = 0
+                
                 # Measure base discharge if not ready
                 if not base_discharge_ready:
                     base_discharge_samples.append(DISCHARGE_LEVEL_mA)
                     
                     if len(base_discharge_samples) >= BASE_DISCHARGE_MEASURE_SEC:
-                        # Calculate median/average of base discharge
+                        # BUG B FIX: Use minimum stable value to ensure load is not connected
+                        # Calculate both min and median for validation
                         sorted_samples = sorted(base_discharge_samples)
+                        min_discharge = sorted_samples[0]
+                        
                         # Use median to avoid outliers
                         mid = len(sorted_samples) // 2
                         if len(sorted_samples) % 2 == 0:
-                            base_discharge_mA = (sorted_samples[mid-1] + sorted_samples[mid]) / 2
+                            median_discharge = (sorted_samples[mid-1] + sorted_samples[mid]) / 2
                         else:
-                            base_discharge_mA = sorted_samples[mid]
+                            median_discharge = sorted_samples[mid]
+                        
+                        # Calculate noise in window
+                        noise_in_window = sorted_samples[-1] - sorted_samples[0]
+                        
+                        # Use minimum to ensure we're measuring UPS alone
+                        base_discharge_mA = min_discharge
                         
                         base_discharge_ready = True
-                        ring_add("[%s] Base UPS discharge: %.1f mA" % (ts_hms(), base_discharge_mA))
+                        ring_add("[%s] BASE_SET: base=%.1fmA window=%dsec noise=%.1fmA base_ready=True" % (ts_hms(), base_discharge_mA, BASE_DISCHARGE_MEASURE_SEC, noise_in_window))
+                        
+                        # FORCE RESET load_connected after base_ready
+                        STATE["load_connected"] = False
+                        STATE["load_state"] = "LOAD_OFF"
+                        load_debounce_counter = 0
+                        load_pending_state = None
+                        ring_add("[%s] base_ready=True: load_connected FORCE RESET to False" % (ts_hms(),))
                 else:
-                    # Calculate extra discharge above base UPS consumption
+                    # Calculate extra discharge above base UPS consumption (using INSTANT discharge, not averaged)
                     extra_mA = max(0, DISCHARGE_LEVEL_mA - base_discharge_mA)
                     
                     # Determine desired load state based on EXTRA discharge
@@ -551,12 +623,12 @@ async def ina_task():
                                     STATE["load_connected"] = True
                                     STATE["last_load_on"] = ts_hms()
                                     add_event("🔌 Навантаження підключено (+%.1f mA)" % extra_mA)
-                                    ring_add("[%s] >>> EVENT: LOAD CONNECTED (+%.1f mA, total %.1f mA) <<<" % (ts_hms(), extra_mA, DISCHARGE_LEVEL_mA))
+                                    ring_add("[%s] >>> EVENT: LOAD CONNECTED (+%.1f mA extra, total %.1f mA) <<<" % (ts_hms(), extra_mA, DISCHARGE_LEVEL_mA))
                                 else:
                                     STATE["load_connected"] = False
                                     STATE["last_load_off"] = ts_hms()
                                     add_event("⚠️ Навантаження відключено")
-                                    ring_add("[%s] >>> EVENT: LOAD DISCONNECTED <<<" % (ts_hms(),))
+                                    ring_add("[%s] >>> EVENT: LOAD DISCONNECTED (extra %.1f mA < %.1f mA threshold) <<<" % (ts_hms(), extra_mA, LOAD_OFF_mA))
                                 
                                 # Reset debounce
                                 load_debounce_counter = 0
@@ -569,6 +641,12 @@ async def ina_task():
                         # State matches - reset debounce
                         load_debounce_counter = 0
                         load_pending_state = None
+                    
+                    # LOG EVERY SECOND: discharge, base_discharge, extra, thresholds for debugging
+                    ring_add("[%s] LOAD_DEBUG: discharge=%.1f base=%.1f extra=%.1f | LOAD_ON_thresh=%.1f LOAD_OFF_thresh=%.1f | load_state=%s desired=%s debounce=%d" % (
+                        ts_hms(), DISCHARGE_LEVEL_mA, base_discharge_mA, extra_mA, 
+                        LOAD_ON_mA, LOAD_OFF_mA, STATE["load_state"], desired_load_state, load_debounce_counter
+                    ))
 
             # mAh accumulation only when discharge
             if STATE["mains_state"] == "MAINS_OFF":
