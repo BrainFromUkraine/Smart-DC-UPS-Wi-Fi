@@ -1,0 +1,48 @@
+# MicroPython
+*.pyc
+__pycache__/
+.pytest_cache/
+
+# Log files
+*.log
+ina_log.csv
+
+# Wi-Fi credentials
+wifi.json
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Backup files
+*.bak
+*.backup
+*~
+
+# Temporary files
+*.tmp
+temp/
+tmp/
+
+# Python virtual environment
+venv/
+env/
+ENV/
+
+# Distribution / packaging
+dist/
+build/
+*.egg-info/
+
+# ESP32 specific
+*.bin
+*.elf
+*.map
