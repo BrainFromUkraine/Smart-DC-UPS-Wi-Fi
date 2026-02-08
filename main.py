@@ -26,10 +26,17 @@ WIN_SIZE   = 6
 # - When 240V ON: Itotal ≈ -10mA (charging, negative after invert)
 # - When 240V OFF: Itotal ≈ +170mA (discharge, positive)
 THRESH_CHARGE_mA    = -50   # charging (negative = charging)
-THRESH_DISCHARGE_mA = 100   # discharge (positive = discharging)
 
-# Load detection threshold (change in current when load connects/disconnects)
-THRESH_LOAD_CHANGE_mA = 30  # Minimum change to detect load connection/disconnection
+# Mains detection thresholds with hysteresis (based on discharge_mA which is always positive)
+MAINS_OFF_DISCHARGE_mA = 60  # Mains OFF when discharge > 60mA
+MAINS_ON_DISCHARGE_mA = 20   # Mains ON when discharge < 20mA
+
+# Load detection thresholds with hysteresis (only active during MAINS_OFF)
+# Based on EXTRA discharge above base UPS consumption
+LOAD_ON_mA = 60      # Extra discharge to detect load connected
+LOAD_OFF_mA = 20     # Extra discharge to detect load disconnected
+LOAD_DEBOUNCE_SEC = 4  # Debounce time for load state changes
+BASE_DISCHARGE_MEASURE_SEC = 4  # Time to measure base discharge after mains lost
 
 # AP provisioning
 AP_SSID = "INA-SETUP"
@@ -140,6 +147,9 @@ STATE = {
     "last_mains_off": "",
     "last_load_on": "",
     "last_load_off": "",
+    "discharge_mA": 0.0,  # Current discharge level (always positive)
+    "mains_state": "UNKNOWN",  # MAINS_ON or MAINS_OFF
+    "load_state": "UNKNOWN",   # LOAD_ON or LOAD_OFF (only valid when mains_state == MAINS_OFF)
 }
 
 ring = []          # last text lines for UI
@@ -327,7 +337,7 @@ async def ina_task():
     # CSV header
     try:
         if LOG_FILE not in os.listdir():
-            log_csv("time,ms,uptime_s,bus_V,raw_mA,itotal_mA,avg_mA,state,mAh")
+            log_csv("time,ms,uptime_s,bus_V,raw_mA,itotal_mA,avg_mA,discharge_mA,state,mAh")
     except:
         pass
 
@@ -385,9 +395,12 @@ async def ina_task():
     # Initialize mains_connected based on first real measurement
     first_measurement = True
     
-    # For load detection - track average current when mains is ON
-    prev_avg_when_mains_on = 0.0
-    load_detection_samples = 0
+    # Load detection state machine (only active during MAINS_OFF)
+    load_debounce_counter = 0
+    load_pending_state = None
+    base_discharge_mA = 0.0  # Base UPS consumption when mains OFF
+    base_discharge_samples = []  # Samples for measuring base discharge
+    base_discharge_ready = False  # Flag indicating base discharge is measured
 
     while True:
         try:
@@ -406,31 +419,46 @@ async def ina_task():
                 win.pop(0)
             avg = sum(win)/len(win)
 
-            # state decision
-            prev_state = STATE["last_state"]
-            
-            # When invert=True, discharge becomes negative, charging becomes positive
-            # When invert=False, discharge is positive, charging is negative
+            # Calculate discharge level (always positive)
             if STATE["invert"]:
-                # Inverted: discharge < -100, charging > +50
-                if avg < -THRESH_DISCHARGE_mA:
-                    st = "MAINS_LOST_DISCHARGE"
-                elif avg > -THRESH_CHARGE_mA:
-                    st = "MAINS_OK_CHARGING"
-                else:
-                    st = "IDLE"
+                DISCHARGE_LEVEL_mA = max(-avg, 0)
             else:
-                # Normal: discharge > +100, charging < -50
-                if avg > THRESH_DISCHARGE_mA:
-                    st = "MAINS_LOST_DISCHARGE"
-                elif avg < THRESH_CHARGE_mA:
-                    st = "MAINS_OK_CHARGING"
+                DISCHARGE_LEVEL_mA = max(avg, 0)
+            
+            STATE["discharge_mA"] = DISCHARGE_LEVEL_mA
+
+            # === MAINS STATE MACHINE ===
+            prev_state = STATE["last_state"]
+            prev_mains_state = STATE["mains_state"]
+            
+            # Determine mains state using discharge_mA (always positive) with hysteresis
+            if DISCHARGE_LEVEL_mA > MAINS_OFF_DISCHARGE_mA:
+                # High discharge - mains is OFF
+                st = "MAINS_LOST_DISCHARGE"
+                STATE["mains_state"] = "MAINS_OFF"
+            elif DISCHARGE_LEVEL_mA < MAINS_ON_DISCHARGE_mA:
+                # Low discharge - mains is ON, determine if charging or idle
+                if STATE["invert"]:
+                    # Inverted: charging when avg > +50 (positive = charging)
+                    if avg > -THRESH_CHARGE_mA:
+                        st = "MAINS_OK_CHARGING"
+                    else:
+                        st = "IDLE"
                 else:
-                    st = "IDLE"
+                    # Normal: charging when avg < -50 (negative = charging)
+                    if avg < THRESH_CHARGE_mA:
+                        st = "MAINS_OK_CHARGING"
+                    else:
+                        st = "IDLE"
+                STATE["mains_state"] = "MAINS_ON"
+            else:
+                # In hysteresis zone - maintain current state
+                st = STATE["last_state"] if STATE["last_state"] != "UNKNOWN" else "IDLE"
+                # Keep previous mains_state (no change in hysteresis zone)
 
             # Set initial mains state on first real measurement
             if first_measurement and st != "UNKNOWN":
-                if st == "MAINS_LOST_DISCHARGE":
+                if STATE["mains_state"] == "MAINS_OFF":
                     STATE["mains_connected"] = False
                     add_event("⚠️ Система запущена: Роутер працює від батареї (світло відсутнє)")
                 else:
@@ -438,81 +466,121 @@ async def ina_task():
                     add_event("✅ Система запущена: Мережа 240V підключена")
                 first_measurement = False
 
-            # Detect state changes and add user-friendly events
-            if prev_state != st and prev_state != "UNKNOWN":
-                if st == "MAINS_LOST_DISCHARGE" and prev_state != "MAINS_LOST_DISCHARGE":
+            # Detect mains state changes
+            if prev_mains_state != STATE["mains_state"] and prev_mains_state != "UNKNOWN":
+                if STATE["mains_state"] == "MAINS_OFF":
+                    # Mains power lost
                     STATE["mains_connected"] = False
                     STATE["last_mains_off"] = ts_hms()
                     add_event("⚠️ СВІТЛО ВІДКЛЮЧЕНО! Роутер працює від батареї")
                     ring_add("[%s] >>> EVENT: MAINS POWER LOST <<<" % (ts_hms(),))
                     
-                elif st == "MAINS_OK_CHARGING" and prev_state == "MAINS_LOST_DISCHARGE":
+                    # Start measuring base discharge
+                    base_discharge_samples = []
+                    base_discharge_ready = False
+                    ring_add("[%s] Measuring base UPS discharge..." % (ts_hms(),))
+                    
+                elif STATE["mains_state"] == "MAINS_ON" and prev_mains_state == "MAINS_OFF":
+                    # Mains power restored
                     STATE["mains_connected"] = True
                     STATE["last_mains_on"] = ts_hms()
                     add_event("✅ Світло з'явилось! Батарея заряджається")
                     ring_add("[%s] >>> EVENT: MAINS POWER RESTORED <<<" % (ts_hms(),))
+                    
                     # Reset mAh counter when mains restored
                     if STATE["mAh"] > 0:
                         add_event("📊 Використано батареї: %.1f mAh" % STATE["mAh"])
                     STATE["mAh"] = 0.0
                     
-                elif st == "IDLE" and prev_state == "MAINS_LOST_DISCHARGE":
-                    STATE["mains_connected"] = True
-                    STATE["last_mains_on"] = ts_hms()
-                    add_event("✅ Світло з'явилось!")
-                    ring_add("[%s] >>> EVENT: MAINS POWER RESTORED <<<" % (ts_hms(),))
+                    # Force load_connected to False when mains returns
+                    if STATE["load_connected"]:
+                        STATE["load_connected"] = False
+                        STATE["load_state"] = "LOAD_OFF"
+                        ring_add("[%s] Mains restored: load_connected reset to False" % (ts_hms(),))
                     
-                elif st == "MAINS_LOST_DISCHARGE" and prev_state == "IDLE":
-                    STATE["mains_connected"] = False
-                    STATE["last_mains_off"] = ts_hms()
-                    add_event("⚠️ СВІТЛО ВІДКЛЮЧЕНО! Роутер працює від батареї")
-                    ring_add("[%s] >>> EVENT: MAINS POWER LOST <<<" % (ts_hms(),))
+                    # Reset load detection state
+                    load_debounce_counter = 0
+                    load_pending_state = None
+                    base_discharge_ready = False
 
             STATE["last_state"] = st
-            
-            # Load detection when mains is ON (CHARGING or IDLE state)
-            if st in ["MAINS_OK_CHARGING", "IDLE"] and STATE["mains_connected"]:
-                load_detection_samples += 1
-                
-                # After collecting enough samples, check for load changes
-                if load_detection_samples > WIN_SIZE * 2:
-                    current_avg = abs(avg)
+
+            # === LOAD STATE MACHINE (only active during MAINS_OFF) ===
+            if STATE["mains_state"] == "MAINS_OFF":
+                # Measure base discharge if not ready
+                if not base_discharge_ready:
+                    base_discharge_samples.append(DISCHARGE_LEVEL_mA)
                     
-                    # Detect significant change in current
-                    if abs(current_avg - prev_avg_when_mains_on) > THRESH_LOAD_CHANGE_mA:
-                        # Load connected (current increased)
-                        if current_avg > prev_avg_when_mains_on + THRESH_LOAD_CHANGE_mA:
-                            if not STATE["load_connected"]:
-                                STATE["load_connected"] = True
-                                STATE["last_load_on"] = ts_hms()
-                                add_event("🔌 Навантаження підключено (%.1f mA)" % current_avg)
-                                ring_add("[%s] >>> EVENT: LOAD CONNECTED (%.1f mA) <<<" % (ts_hms(), current_avg))
+                    if len(base_discharge_samples) >= BASE_DISCHARGE_MEASURE_SEC:
+                        # Calculate median/average of base discharge
+                        sorted_samples = sorted(base_discharge_samples)
+                        # Use median to avoid outliers
+                        mid = len(sorted_samples) // 2
+                        if len(sorted_samples) % 2 == 0:
+                            base_discharge_mA = (sorted_samples[mid-1] + sorted_samples[mid]) / 2
+                        else:
+                            base_discharge_mA = sorted_samples[mid]
                         
-                        # Load disconnected (current decreased)
-                        elif current_avg < prev_avg_when_mains_on - THRESH_LOAD_CHANGE_mA:
-                            if STATE["load_connected"]:
-                                STATE["load_connected"] = False
-                                STATE["last_load_off"] = ts_hms()
-                                add_event("⚠️ Навантаження відключено")
-                                ring_add("[%s] >>> EVENT: LOAD DISCONNECTED <<<" % (ts_hms(),))
+                        base_discharge_ready = True
+                        ring_add("[%s] Base UPS discharge: %.1f mA" % (ts_hms(), base_discharge_mA))
+                else:
+                    # Calculate extra discharge above base UPS consumption
+                    extra_mA = max(0, DISCHARGE_LEVEL_mA - base_discharge_mA)
                     
-                    # Update baseline for next comparison
-                    prev_avg_when_mains_on = current_avg
-                    load_detection_samples = 0
+                    # Determine desired load state based on EXTRA discharge
+                    if extra_mA > LOAD_ON_mA:
+                        desired_load_state = "LOAD_ON"
+                    elif extra_mA < LOAD_OFF_mA:
+                        desired_load_state = "LOAD_OFF"
+                    else:
+                        # In hysteresis zone - maintain current state
+                        desired_load_state = STATE["load_state"]
+                    
+                    # Debounce logic
+                    if desired_load_state != STATE["load_state"]:
+                        if load_pending_state == desired_load_state:
+                            # Continue counting
+                            load_debounce_counter += SAMPLE_SEC
+                            
+                            if load_debounce_counter >= LOAD_DEBOUNCE_SEC:
+                                # State change confirmed
+                                prev_load_state = STATE["load_state"]
+                                STATE["load_state"] = desired_load_state
+                                
+                                if desired_load_state == "LOAD_ON":
+                                    STATE["load_connected"] = True
+                                    STATE["last_load_on"] = ts_hms()
+                                    add_event("🔌 Навантаження підключено (+%.1f mA)" % extra_mA)
+                                    ring_add("[%s] >>> EVENT: LOAD CONNECTED (+%.1f mA, total %.1f mA) <<<" % (ts_hms(), extra_mA, DISCHARGE_LEVEL_mA))
+                                else:
+                                    STATE["load_connected"] = False
+                                    STATE["last_load_off"] = ts_hms()
+                                    add_event("⚠️ Навантаження відключено")
+                                    ring_add("[%s] >>> EVENT: LOAD DISCONNECTED <<<" % (ts_hms(),))
+                                
+                                # Reset debounce
+                                load_debounce_counter = 0
+                                load_pending_state = None
+                        else:
+                            # New pending state
+                            load_pending_state = desired_load_state
+                            load_debounce_counter = SAMPLE_SEC
+                    else:
+                        # State matches - reset debounce
+                        load_debounce_counter = 0
+                        load_pending_state = None
 
-            # mAh only when discharge
-            if st == "MAINS_LOST_DISCHARGE":
-                # Use absolute value because when inverted, discharge is negative
-                discharge = abs(avg)
-                STATE["mAh"] += discharge * (SAMPLE_SEC / 3600.0)
+            # mAh accumulation only when discharge
+            if STATE["mains_state"] == "MAINS_OFF":
+                STATE["mAh"] += DISCHARGE_LEVEL_mA * (SAMPLE_SEC / 3600.0)
 
-            line = "[%s | %d] Up:%5.1fs Bus:%5.3fV Raw:%7.1fmA Itotal:%7.1fmA Avg:%7.1fmA %s mAh:%.3f" % (
-                ts_hms(), ms, up, bus, raw, itotal, avg, st, STATE["mAh"]
+            line = "[%s | %d] Up:%5.1fs Bus:%5.3fV Raw:%7.1fmA Itotal:%7.1fmA Avg:%7.1fmA Discharge:%6.1fmA %s mAh:%.3f" % (
+                ts_hms(), ms, up, bus, raw, itotal, avg, DISCHARGE_LEVEL_mA, st, STATE["mAh"]
             )
             ring_add(line)
 
-            csv = "%s,%d,%.1f,%.3f,%.1f,%.1f,%.1f,%s,%.3f" % (
-                ts_hms(), ms, up, bus, raw, itotal, avg, st, STATE["mAh"]
+            csv = "%s,%d,%.1f,%.3f,%.1f,%.1f,%.1f,%.1f,%s,%.3f" % (
+                ts_hms(), ms, up, bus, raw, itotal, avg, DISCHARGE_LEVEL_mA, st, STATE["mAh"]
             )
             log_csv(csv)
             
@@ -561,6 +629,10 @@ HTML = """<!doctype html>
     <div class="info-row">
       <span class="info-label">Стан мережі 240V:</span>
       <span class="info-value" id="mains-status">Завантаження...</span>
+    </div>
+    <div class="info-row">
+      <span class="info-label">Розряд батареї:</span>
+      <span class="info-value" id="discharge-level">0 mA</span>
     </div>
     <div class="info-row">
       <span class="info-label">Використано батареї:</span>
@@ -659,6 +731,9 @@ async function updateInfo(){
   }else{
     mainsEl.innerHTML = '<span class="power-off">⚠️ ВІДКЛЮЧЕНО!</span>';
   }
+  
+  // Update discharge level
+  document.getElementById("discharge-level").textContent = j.discharge_mA.toFixed(1) + " mA";
   
   // Update battery usage
   document.getElementById("battery-used").textContent = j.mAh.toFixed(1) + " mAh";
@@ -877,6 +952,9 @@ async def handle_client(cl):
                 "last_mains_off": STATE["last_mains_off"],
                 "last_load_on": STATE["last_load_on"],
                 "last_load_off": STATE["last_load_off"],
+                "discharge_mA": round(STATE["discharge_mA"], 1),
+                "mains_state": STATE["mains_state"],
+                "load_state": STATE["load_state"],
             })
 
         elif path == "/api/events" and method == "GET":
