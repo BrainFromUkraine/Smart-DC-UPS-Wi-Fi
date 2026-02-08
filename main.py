@@ -28,6 +28,9 @@ WIN_SIZE   = 6
 THRESH_CHARGE_mA    = -50   # charging (negative = charging)
 THRESH_DISCHARGE_mA = 100   # discharge (positive = discharging)
 
+# Load detection threshold (change in current when load connects/disconnects)
+THRESH_LOAD_CHANGE_mA = 30  # Minimum change to detect load connection/disconnection
+
 # AP provisioning
 AP_SSID = "INA-SETUP"
 AP_PASS = "12345678"   # міняй якщо хочеш
@@ -381,6 +384,10 @@ async def ina_task():
     
     # Initialize mains_connected based on first real measurement
     first_measurement = True
+    
+    # For load detection - track average current when mains is ON
+    prev_avg_when_mains_on = 0.0
+    load_detection_samples = 0
 
     while True:
         try:
