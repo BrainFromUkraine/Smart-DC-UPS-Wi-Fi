@@ -23,10 +23,10 @@ WIN_SIZE   = 6
 
 # Thresholds relative to baseline (mA)
 # Adjusted based on real measurements:
-# - When 240V ON: Itotal ≈ 20-50mA (small fluctuations)
-# - When 240V OFF: Itotal ≈ 260mA (real discharge)
-THRESH_CHARGE_mA    = -50   # charging (more negative = charging)
-THRESH_DISCHARGE_mA = 100   # discharge (must be > normal fluctuations)
+# - When 240V ON: Itotal ≈ -10mA (charging, negative after invert)
+# - When 240V OFF: Itotal ≈ +170mA (discharge, positive)
+THRESH_CHARGE_mA    = -50   # charging (negative = charging)
+THRESH_DISCHARGE_mA = 100   # discharge (positive = discharging)
 
 # AP provisioning
 AP_SSID = "INA-SETUP"
@@ -401,12 +401,25 @@ async def ina_task():
 
             # state decision
             prev_state = STATE["last_state"]
-            if avg > THRESH_DISCHARGE_mA:
-                st = "MAINS_LOST_DISCHARGE"
-            elif avg < THRESH_CHARGE_mA:
-                st = "MAINS_OK_CHARGING"
+            
+            # When invert=True, discharge becomes negative, charging becomes positive
+            # When invert=False, discharge is positive, charging is negative
+            if STATE["invert"]:
+                # Inverted: discharge < -100, charging > +50
+                if avg < -THRESH_DISCHARGE_mA:
+                    st = "MAINS_LOST_DISCHARGE"
+                elif avg > -THRESH_CHARGE_mA:
+                    st = "MAINS_OK_CHARGING"
+                else:
+                    st = "IDLE"
             else:
-                st = "IDLE"
+                # Normal: discharge > +100, charging < -50
+                if avg > THRESH_DISCHARGE_mA:
+                    st = "MAINS_LOST_DISCHARGE"
+                elif avg < THRESH_CHARGE_mA:
+                    st = "MAINS_OK_CHARGING"
+                else:
+                    st = "IDLE"
 
             # Set initial mains state on first real measurement
             if first_measurement and st != "UNKNOWN":
@@ -452,7 +465,8 @@ async def ina_task():
 
             # mAh only when discharge
             if st == "MAINS_LOST_DISCHARGE":
-                discharge = avg if avg > 0 else 0.0
+                # Use absolute value because when inverted, discharge is negative
+                discharge = abs(avg)
                 STATE["mAh"] += discharge * (SAMPLE_SEC / 3600.0)
 
             line = "[%s | %d] Up:%5.1fs Bus:%5.3fV Raw:%7.1fmA Itotal:%7.1fmA Avg:%7.1fmA %s mAh:%.3f" % (
