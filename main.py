@@ -770,16 +770,17 @@ async def sse_handler(cl):
                 return
 
         last_len = len(snap)
-        timeout_count = 0
+        keepalive_count = 0
         
-        while timeout_count < 60:  # Max 30 seconds idle
+        # Infinite loop for live updates
+        while True:
             await asyncio.sleep(0.5)
             cur = ring[:]
             
             if len(cur) > last_len:
                 new = cur[last_len:]
                 last_len = len(cur)
-                timeout_count = 0
+                keepalive_count = 0
                 
                 for ln in new:
                     try:
@@ -787,10 +788,10 @@ async def sse_handler(cl):
                     except:
                         return
             else:
-                timeout_count += 1
+                keepalive_count += 1
                 
-                # Send keepalive every 10 seconds
-                if timeout_count % 20 == 0:
+                # Send keepalive every 10 seconds to prevent timeout
+                if keepalive_count % 20 == 0:
                     try:
                         cl.send(": keepalive\n\n".encode())
                     except:
