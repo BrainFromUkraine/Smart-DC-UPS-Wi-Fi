@@ -843,7 +843,7 @@ async def sse_handler(cl):
 
 async def handle_client(cl):
     try:
-        cl.settimeout(3)
+        cl.settimeout(5)  # Increased from 3 to 5 seconds
         data = cl.recv(2048)
         if not data:
             cl.close()
