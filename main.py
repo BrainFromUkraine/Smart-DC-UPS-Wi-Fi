@@ -713,7 +713,7 @@ async function forget(){
 scan();
 status();
 startSSE();
-setInterval(status, 3000);
+setInterval(status, 1000);  // Update every 1 second for live updates
 </script>
 </body>
 </html>
